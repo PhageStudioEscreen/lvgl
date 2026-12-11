@@ -67,6 +67,13 @@ typedef struct {
     drmModePropertyPtr crtc_props[128];
     drmModePropertyPtr conn_props[128];
     drm_buffer_t drm_bufs[2]; /*DUMB buffers*/
+    /* Per-instance flag: the first atomic commit performs the modeset.
+     * This used to be a function-static variable, which broke suspend/resume
+     * cycles: after the first suspend the flag stayed 0 forever, so every
+     * later resume created a fresh drm_dev_t whose first commit never
+     * modeset the CRTC -- the screen was never lit (black screen). Each
+     * display instance must modeset exactly once on its own. */
+    int need_modeset;
 } drm_dev_t;
 
 /**********************
@@ -124,21 +131,65 @@ void lv_linux_drm_destory(lv_display_t * disp)
         return;
     }
 
+    /* Wait for any in-flight non-blocking page flip so its framebuffer stays
+     * referenced until the unmaps below. */
+    if(drm_dev->fd >= 0) {
+        drm_flush_wait(disp);
+    }
+
     if(drm_dev->drm_bufs[0].buffer != NULL) {
         munmap(drm_dev->drm_bufs[0].map, drm_dev->drm_bufs[0].size);
         lv_free(drm_dev->drm_bufs[0].buffer);
+        drm_dev->drm_bufs[0].buffer    = NULL;
+        drm_dev->drm_bufs[0].map       = NULL;
+        drm_dev->drm_bufs[0].fb_handle = 0;
     }
 
     if(drm_dev->drm_bufs[1].buffer != NULL) {
         munmap(drm_dev->drm_bufs[1].map, drm_dev->drm_bufs[1].size);
         lv_free(drm_dev->drm_bufs[1].buffer);
+        drm_dev->drm_bufs[1].buffer    = NULL;
+        drm_dev->drm_bufs[1].map       = NULL;
+        drm_dev->drm_bufs[1].fb_handle = 0;
     }
 
-    if(drm_dev->fd > 0) {
+    if(drm_dev->fd >= 0) {
+        /* Blank the CRTC BEFORE closing the fd.
+         * Otherwise the kernel keeps scanning out of a dumb buffer we are
+         * about to destroy, and the next master has to fight the stale
+         * active state, which shows up as a black or frozen screen after an
+         * app switch. Turn the CRTC off atomically, then wait for the flip
+         * so the hardware is provably idle at close() time. */
+        drmModeAtomicReq * req = drmModeAtomicAlloc();
+        if(req) {
+            if(drm_dev->crtc) {
+                drmModeAtomicAddProperty(req, drm_dev->crtc_id,
+                                         get_crtc_property_id(drm_dev, "ACTIVE"), 0);
+                int ret = drmModeAtomicCommit(drm_dev->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+                                              drm_dev);
+                if(ret == 0) {
+                    /* Wait until the blanking flip completes so the CRTC is
+                     * genuinely off before the fd (and master) go away. */
+                    drm_flush_wait(disp);
+                } else {
+                    LV_LOG_WARN("CRTC blank on destroy failed: %s", strerror(errno));
+                }
+            }
+            drmModeAtomicFree(req);
+        }
+
+        /* Release our master lock eagerly. Kernel-side master cleanup runs
+         * asynchronously when the fd closes, so a new master that opens the
+         * card immediately afterwards may still find us occupying it; an
+         * explicit drop makes the handover deterministic. */
+        drmDropMaster(drm_dev->fd);
+
         close(drm_dev->fd);
+        drm_dev->fd = -1;
     }
 
     lv_free(drm_dev);
+    lv_display_set_driver_data(disp, NULL);
 
     LV_LOG_INFO("DRM descory");
 }
@@ -164,7 +215,7 @@ lv_display_t * lv_linux_drm_create(void)
     return disp;
 }
 
-void lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t connector_id)
+int lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t connector_id)
 {
     drm_dev_t * drm_dev = lv_display_get_driver_data(disp);
     int ret;
@@ -173,7 +224,7 @@ void lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t conne
     if(ret) {
         close(drm_dev->fd);
         drm_dev->fd = -1;
-        return;
+        return -1;
     }
 
     ret = drm_setup_buffers(drm_dev);
@@ -181,7 +232,7 @@ void lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t conne
         LV_LOG_ERROR("DRM buffer allocation failed");
         close(drm_dev->fd);
         drm_dev->fd = -1;
-        return;
+        return -1;
     }
 
     LV_LOG_INFO("DRM subsystem and buffer mapped successfully");
@@ -204,6 +255,8 @@ void lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t conne
 
     LV_LOG_INFO("Resolution is set to %" LV_PRId32 "x%" LV_PRId32 " at %" LV_PRId32 "dpi", hor_res, ver_res,
                 lv_display_get_dpi(disp));
+
+    return 0;
 }
 
 /**********************
@@ -389,13 +442,22 @@ static int drm_add_conn_property(drm_dev_t * drm_dev, const char * name, uint64_
 static int drm_dmabuf_set_plane(drm_dev_t * drm_dev, drm_buffer_t * buf)
 {
     int ret;
-    static int first = 1;
-    uint32_t flags   = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+    uint32_t flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+
+    if(drm_dev->req) {
+        /* A previous non-blocking commit is still pending (its page-flip
+         * event has not been delivered yet). Allocating a second request on
+         * top of it would leak the pending one and desynchronize the flip
+         * bookkeeping, so skip this frame instead. */
+        return 0;
+    }
 
     drm_dev->req = drmModeAtomicAlloc();
 
-    /* On first Atomic commit, do a modeset */
-    if(first) {
+    /* On first Atomic commit, do a modeset. need_modeset is per-display now
+     * (it used to be a function-static), so every suspend/resume cycle
+     * modesets exactly once again instead of leaving the CRTC unlit. */
+    if(drm_dev->need_modeset) {
         drm_add_conn_property(drm_dev, "CRTC_ID", drm_dev->crtc_id);
 
         drm_add_crtc_property(drm_dev, "MODE_ID", drm_dev->blob_id);
@@ -403,7 +465,7 @@ static int drm_dmabuf_set_plane(drm_dev_t * drm_dev, drm_buffer_t * buf)
 
         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
 
-        first = 0;
+        drm_dev->need_modeset = 0;
     }
 
     drm_add_plane_property(drm_dev, "FB_ID", buf->fb_handle);
@@ -637,9 +699,9 @@ static int drm_open(const char * path)
     uint64_t has_dumb;
     int ret;
 
-    fd = open(path, O_RDWR);
+    fd = open(path, O_RDWR | O_CLOEXEC);
     if(fd < 0) {
-        LV_LOG_ERROR("cannot open \"%s\"", path);
+        LV_LOG_ERROR("cannot open \"%s\": %s", path, strerror(errno));
         return -1;
     }
 
@@ -728,6 +790,7 @@ static int drm_setup(drm_dev_t * drm_dev, const char * device_path, int64_t conn
     drm_dev->drm_event_ctx.version           = DRM_EVENT_CONTEXT_VERSION;
     drm_dev->drm_event_ctx.page_flip_handler = page_flip_handler;
     drm_dev->fourcc                          = fourcc;
+    drm_dev->need_modeset                    = 1;
 
     LV_LOG_INFO("drm: Found plane_id: %u connector_id: %d crtc_id: %d", drm_dev->plane_id, drm_dev->conn_id,
                 drm_dev->crtc_id);

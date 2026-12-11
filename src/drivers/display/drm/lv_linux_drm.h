@@ -32,7 +32,12 @@ extern "C" {
  **********************/
 lv_display_t * lv_linux_drm_create(void);
 void lv_linux_drm_destory(lv_display_t * disp);
-void lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t connector_id);
+/* Returns 0 on success, negative on failure (open/setup/buffer allocation
+ * failed, e.g. because another process still holds the DRM master lock).
+ * Callers must check this: on failure the display has no usable fd and
+ * must not be made the default display, otherwise LVGL renders into a dead
+ * device and the screen stays black. */
+int lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t connector_id);
 
 /**********************
  *      MACROS
