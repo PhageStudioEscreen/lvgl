@@ -19,6 +19,7 @@
 #include <libswscale/swscale.h>
 #include <string.h>
 
+
 /*********************
  *      DEFINES
  *********************/
@@ -401,6 +402,65 @@ static bool ffmpeg_pix_fmt_is_yuv(enum AVPixelFormat pix_fmt)
     return !(desc->flags & AV_PIX_FMT_FLAG_RGB) && desc->nb_components >= 2;
 }
 
+#if defined(PGS_SIM_FFMPEG) && PGS_SIM_FFMPEG
+/*
+ * Software YUV 4:2:0 -> BGR0 (LVGL 32 bpp native) conversion, used on the PC
+ * simulator only - see ffmpeg_output_video_frame for why libswscale is not
+ * called there. Fixed point BT.601 for limited-range input, the same matrix
+ * swscale applies to SD sources:
+ *
+ *   R = 1.164 (Y-16)                 + 1.596 (V-128)
+ *   G = 1.164 (Y-16) - 0.391 (U-128) - 0.813 (V-128)
+ *   B = 1.164 (Y-16) + 2.017 (U-128)
+ *
+ * scaled by 256 for integer math. Chroma is nearest-neighbour (the chroma
+ * planes are half resolution); invisible on slow moving content at this
+ * resolution, and cheap enough for the background clip's 536x240@10 fps.
+ */
+static void ffmpeg_convert_yuv420p_to_bgr0(struct ffmpeg_context_s * ffmpeg_ctx, int width, int height)
+{
+    const uint8_t * src_y  = ffmpeg_ctx->video_src_data[0];
+    const uint8_t * src_u  = ffmpeg_ctx->video_src_data[1];
+    const uint8_t * src_v  = ffmpeg_ctx->video_src_data[2];
+    int src_y_ls           = ffmpeg_ctx->video_src_linesize[0];
+    int src_uv_ls          = ffmpeg_ctx->video_src_linesize[1];
+    uint8_t * dst          = ffmpeg_ctx->video_dst_data[0];
+    int dst_ls             = ffmpeg_ctx->video_dst_linesize[0];
+    bool full_range        = (ffmpeg_ctx->video_dec_ctx->pix_fmt == AV_PIX_FMT_YUVJ420P);
+    int y, x;
+
+    for(y = 0; y < height; y++) {
+        const uint8_t * row_y  = src_y + y * src_y_ls;
+        const uint8_t * row_u  = src_u + (y >> 1) * src_uv_ls;
+        const uint8_t * row_v  = src_v + (y >> 1) * src_uv_ls;
+        uint8_t * row_dst      = dst + y * dst_ls;
+
+        for(x = 0; x < width; x++) {
+            int yy = (int)row_y[x]     - (full_range ? 0 : 16);
+            int uu = (int)row_u[x >> 1] - 128;
+            int vv = (int)row_v[x >> 1] - 128;
+            int c  = 298 * yy;
+            int rr = (c + 409 * vv + 128) >> 8;
+            int gg = (c - 100 * uu - 208 * vv + 128) >> 8;
+            int bb = (c + 516 * uu + 128) >> 8;
+
+            if(rr < 0) rr = 0;
+            else if(rr > 255) rr = 255;
+            if(gg < 0) gg = 0;
+            else if(gg > 255) gg = 255;
+            if(bb < 0) bb = 0;
+            else if(bb > 255) bb = 255;
+
+            /* BGR0 in memory (little endian): B, G, R, unused */
+            row_dst[4 * x + 0] = (uint8_t)bb;
+            row_dst[4 * x + 1] = (uint8_t)gg;
+            row_dst[4 * x + 2] = (uint8_t)rr;
+            row_dst[4 * x + 3] = 0;
+        }
+    }
+}
+#endif /* PGS_SIM_FFMPEG */
+
 static int ffmpeg_output_video_frame(struct ffmpeg_context_s * ffmpeg_ctx)
 {
     int ret = -1;
@@ -431,6 +491,36 @@ static int ffmpeg_output_video_frame(struct ffmpeg_context_s * ffmpeg_ctx)
      */
     av_image_copy(ffmpeg_ctx->video_src_data, ffmpeg_ctx->video_src_linesize, (const uint8_t **)(frame->data),
                   frame->linesize, ffmpeg_ctx->video_dec_ctx->pix_fmt, width, height);
+
+#if defined(PGS_SIM_FFMPEG) && PGS_SIM_FFMPEG
+    /* PC simulator: decode the common 4:2:0 case with the software converter
+     * above instead of libswscale. The host ffmpeg (4.4 backport on Ubuntu
+     * 22.04) corrupts the process heap while the backported swscale runs -
+     * glibc aborts inside malloc with any clip, even though probes proved
+     * the destination buffer is never overrun; the damage happens inside
+     * swscale itself. Skipping libswscale entirely (context creation too)
+     * makes the path deterministic across ffmpeg versions. Target builds are
+     * not compiled with PGS_SIM_FFMPEG and keep the swscale path. */
+    {
+        enum AVPixelFormat src_fmt = ffmpeg_ctx->video_dec_ctx->pix_fmt;
+
+        /* BGR0 explicitly, not TRUE_COLOR: the converter always writes 4
+         * bytes per pixel, and TRUE_COLOR is RGB565 at LV_COLOR_DEPTH 16. */
+        if((src_fmt == AV_PIX_FMT_YUV420P || src_fmt == AV_PIX_FMT_YUVJ420P) &&
+           !ffmpeg_ctx->has_alpha && ffmpeg_ctx->video_dst_pix_fmt == AV_PIX_FMT_BGR0) {
+
+            int lv_linesize = lv_color_format_get_size(LV_COLOR_FORMAT_NATIVE) * width;
+            if(ffmpeg_ctx->video_dst_linesize[0] != lv_linesize) {
+                LV_LOG_ERROR("ffmpeg linesize = %d, but lvgl image require %d",
+                             ffmpeg_ctx->video_dst_linesize[0], lv_linesize);
+                goto failed;
+            }
+
+            ffmpeg_convert_yuv420p_to_bgr0(ffmpeg_ctx, width, height);
+            return height;
+        }
+    }
+#endif /* PGS_SIM_FFMPEG */
 
     if(ffmpeg_ctx->sws_ctx == NULL) {
         int swsFlags = SWS_BILINEAR;
@@ -538,6 +628,8 @@ static int ffmpeg_seek_to_start(struct ffmpeg_context_s * ffmpeg_ctx)
         return -1;
     }
 
+    /* Drop whatever the decoder buffered from before the seek so a restart
+     * always decodes from the beginning of the clip. */
     avcodec_flush_buffers(ffmpeg_ctx->video_dec_ctx);
     return 0;
 }
